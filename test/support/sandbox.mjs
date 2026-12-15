@@ -280,7 +280,7 @@ if (args[0] !== 'install') {
  * shutdown route the way the plugin's own routes do, refusing anything without
  * the launch token and a same-origin `Origin`.
  */
-const FAKE_HARNESS_SOURCE = `import { readFileSync, writeFileSync, appendFileSync } from 'node:fs'
+const FAKE_HARNESS_SOURCE = `import { existsSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -307,8 +307,21 @@ if (process.env.FAKE_FAIL_VERSION && version === process.env.FAKE_FAIL_VERSION) 
   process.exit(3)
 }
 
+if (process.env.FAKE_EXIT_FILE) {
+  // A replacement the test tore down by reading the status route may have been
+  // walled off (401), so it gets a file-based way to leave.
+  setInterval(() => { if (existsSync(process.env.FAKE_EXIT_FILE)) process.exit(0) }, 200).unref()
+}
+
 const server = createServer((req, res) => {
   if (req.url.startsWith('/auto-update/api/v1/status')) {
+    if (process.env.FAKE_STATUS_AUTH_VERSION && version === process.env.FAKE_STATUS_AUTH_VERSION) {
+      // Models harness 0.3.0: a route that declares no auth policy is required,
+      // so the host answers 401 before the plugin's handler runs.
+      res.writeHead(401, { 'content-type': 'text/plain' })
+      res.end('unauthorized')
+      return
+    }
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify(process.env.FAKE_NO_VERSION === '1' ? { ok: true, bootId } : { running: version, bootId, ok: true }))
     return

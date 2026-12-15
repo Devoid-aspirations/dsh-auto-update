@@ -303,6 +303,8 @@ node scripts/verify-in-harness.mjs
 
 **HTTP API**（仅本机回环 + 同源）：
 
+> 这些路由在宿主侧声明为 `auth: 'anonymous'`。从 harness `0.3.0` 起，没声明 `auth` 的路由默认是 `required`，宿主会在插件处理器之前直接回答 401 —— 那会把面板和更新助手自己的健康检查一起挡死（助手是另一个进程，没有会话 cookie）。真正的保护是本机回环 + 同源校验，也就是 `lib/routes.js` 的 `trustedRequest()`。
+
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/auto-update/api/v1/status` | 完整状态文档 |

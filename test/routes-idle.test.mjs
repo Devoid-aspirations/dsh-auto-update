@@ -56,18 +56,40 @@ function response() {
  */
 function routeCapture() {
   let handler = null
+  let registered = null
   const ctx = {
     webServer: {
       register(route) {
+        registered = route
         handler = route.handler
         return () => {
           handler = null
+          registered = null
         }
       },
     },
   }
-  return { ctx, handler: () => handler }
+  return { ctx, handler: () => handler, route: () => registered }
 }
+
+test('the route declares anonymous auth so a 0.3.0 host does not wall it off', () => {
+  // Harness 0.3.0 defaults a route without an auth policy to `required` and
+  // answers 401 before the handler runs. The update helper is a separate
+  // process with no session cookie, so an undeclared route breaks both
+  // verification and the dashboard. The handler's own loopback/origin guard is
+  // the protection, and that is what `anonymous` keeps reachable.
+  const { ctx, route } = routeCapture()
+  registerRoutes(ctx, {
+    status: () => ({}),
+    check: async () => ({}),
+    setChannel: () => ({ channel: 'latest', changed: false }),
+    apply: async () => ({}),
+    logTail: () => '',
+    requestShutdown: () => false,
+    stop: () => {},
+  })
+  assert.equal(route()?.auth, 'anonymous')
+})
 
 test('loopback authorities are exactly the loopback names', () => {
   assert.equal(loopbackAuthority('127.0.0.1:3080'), true)

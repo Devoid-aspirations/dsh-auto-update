@@ -66,6 +66,7 @@ async function setup(options = {}) {
     npmHangsAfterInstall = false,
     npmSlowDeps = false,
     brokenTree = false,
+    statusRequiresAuth = false,
   } = options
   const base = mkdtempSync(join(tmpdir(), 'dsh-auto-update-'))
   const root = join(base, 'npmroot')
@@ -79,15 +80,18 @@ async function setup(options = {}) {
   const port = await freePort()
   const npmLog = join(base, 'npm.log')
   const shutdownLog = join(base, 'shutdown.log')
+  const exitFile = join(base, 'exit')
   const env = {
     ...process.env,
     FAKE_NPM_ROOT: root,
     FAKE_NPM_LOG: npmLog,
     FAKE_SHUTDOWN_LOG: shutdownLog,
+    FAKE_EXIT_FILE: exitFile,
     FAKE_PORT: String(port),
     FAKE_TOKEN: 'test-token',
     ...(failNewVersion ? { FAKE_FAIL_VERSION: TO } : {}),
     ...(npmFails ? { FAKE_NPM_FAIL: '1' } : {}),
+    ...(statusRequiresAuth ? { FAKE_STATUS_AUTH_VERSION: TO } : {}),
     ...(npmLocked > 0 ? { FAKE_NPM_LOCK_COUNT: String(npmLocked), FAKE_NPM_LOCK_FILE: join(base, 'npm-lock.count') } : {}),
     ...(noVersion ? { FAKE_NO_VERSION: '1' } : {}),
     ...(strictShutdown ? { FAKE_SHUTDOWN_STRICT: '1' } : {}),
@@ -187,6 +191,14 @@ async function setup(options = {}) {
     } catch {
       /* already gone */
     }
+    try {
+      // A replacement whose status route is walled off cannot be found by pid
+      // through the route above; the file is its own way out.
+      writeFileSync(exitFile, '')
+    } catch {
+      /* nothing to tell */
+    }
+    await new Promise((settle) => setTimeout(settle, 600))
     clean(base)
   }
 
@@ -410,6 +422,26 @@ test('a replacement that is up but cannot name its version is kept, not rolled b
   const serving = await box.servingVersion()
   assert.notEqual(serving, null, 'something is serving the port')
   assert.notEqual(serving?.bootId, box.currentBoot, 'and it is a different boot')
+})
+
+test('a replacement behind an authentication wall is kept as up, not rolled back', async (t) => {
+  // Harness 0.3.0 made routes without an auth policy `required`: the host
+  // answers 401 before the plugin handler runs. The port is still what decides
+  // the rollback — a healthy new harness must not be reinstalled over a wall.
+  const box = await setup({ statusRequiresAuth: true })
+  t.after(box.teardown)
+
+  const { code } = await box.runHelper()
+  assert.equal(code, 0)
+
+  const state = box.helperState()
+  assert.equal(state.phase, 'succeeded', `helper phase (log: ${box.readLog().slice(-800)})`)
+  assert.equal(state.verified, false, 'the record is honest: the version could not be confirmed')
+  assert.match(box.readLog(), /accepting the replacement as up but unverified/u)
+  assert.match(box.readLog(), /HTTP 401/u)
+
+  assert.equal(fixtureVersion(box.root, PACKAGE), TO, 'the new version stays installed')
+  assert.equal(box.readNpmLog().includes(`install -g ${PACKAGE}@${FROM}`), false, 'the old release was never reinstalled')
 })
 
 test('the harness is asked to stop through the route it actually guards', async (t) => {

@@ -12,6 +12,34 @@
 >
 > 还有一件事要写清楚：`0.1.5` **从未打过 tag**，所以「`0.1.5`」今天指的是**那个版本号**（`57af5f8` 提交的状态），不是一个标好的发布点 —— 页脚的链接因此指向提交而不是 tag。`0.1.0`–`0.1.4` 连提交都没有留下，也不是本仓库里的发布。**要回退到那一版，退的是提交 `57af5f8`，不是某个 tag。** 从 `0.1.6` 起，每一节都在发版当时写，tag 也在那时才真正打上（`v0.1.6` 与 `v0.1.7` 都已存在）。
 
+## [0.6.4] — 2026-12-15
+
+`0.3.0-rc.2` 的升级验不通过，是因为宿主给所有没声明 `auth` 的路由加了登录墙：助手拿不到版本号，把健康的新版本回滚了。
+
+### 为什么改
+
+本地 18:24–18:45 由用户手动触发 `0.2.2-rc.5` → `0.3.0-rc.2` 的升级：
+
+- `10:34:17` `0.3.0-rc.2 boots on disk (0.3.0-rc.2)`，`10:34:21` 新 harness 起来（`boot 6964-…: plugin 0.6.3, harness 0.3.0-rc.2`）；同时在 `10:34:21.606` 还有一个 `boot 30768`（双启动）。
+- `10:34:25` `the replacement exited with code 1`（其中一份抢不到 3080 退出）；`10:35:48` `verification window closed: HTTP 401` → `verification failed: no healthy 0.3.0-rc.2 within 90s (HTTP 401)` → `rolling back to 0.2.2-rc.5`。
+- 根因在 `dsh-host-webserver@0.3.0-rc.2`：`authPolicy(auth, request)` 改成 `typeof auth === "function" ? auth(request) : auth ?? "required"`，`authorize()` 对策略 `required` 且没有会话的请求回 401 —— 而 0.2.2-rc.5 的 webserver 根本没有这层。插件 `ctx.webServer.register(...)` 没声明 `auth`，请求在到达插件处理器之前就 401 了。
+
+### 改了什么
+
+- `lib/routes.js`：注册路由时显式声明 `auth: 'anonymous'`。保护仍在插件自己的 `trustedRequest()`（本机回环 + 同源）；不这么做的话面板与助手的健康检查都会被宿主挡死（助手是另一个进程，没有会话 cookie）。
+- `lib/update-helper.mjs`：`verifyRunning()` 把 HTTP 401/403 与 404 同等对待 ——「服务在答、我们自己的路由读不到」按 settle 窗口后「在服务但未验证」接受（`verified: false`），这样宿主将来再加一道墙也不会把健康的新版本回滚掉。
+- 测试：`test/routes-idle.test.mjs` 断言注册的路由带 `auth: 'anonymous'`；`test/support/sandbox.mjs` 的假 harness 新增 `FAKE_STATUS_AUTH_VERSION`（该版本的状态路由回 401，模拟 0.3.0）与 `FAKE_EXIT_FILE`（被墙住的替换进程由收尾文件退出）；`test/helper-e2e.test.mjs` 新增 `a replacement behind an authentication wall is kept as up, not rolled back`。
+
+### 验证
+
+- `node test/run.mjs` → 13/13 test files passed；`test/helper-e2e.test.mjs` 12/12（含新增那例：假 npm 装上目标版本、替换进程回 401，最终 `phase: succeeded`、`verified: false`、旧版本没有被重装）。
+- 从 `dsh-host-webserver@0.3.0-rc.2` 的 tarball 里直接读到 `authPolicy` 与 `authorize`（见上），确认默认策略 `required` 就是 401 的来源。
+- 发版后需重启 harness 让 0.6.4 生效；`0.3.0-rc.2` 的再次安装要等它在空闲窗口重试（当前 `attempts["0.3.0-rc.2"].count = 1`，未进冷却）。
+
+### 已知未做
+
+- 双启动（DSH Desktop 外壳与助手的 respawn 撞在一起）没改：抢不到端口的那份会退出，不影响结论，但日志里会多一条 `the replacement exited with code 1`。
+
 ## [0.6.3] — 2026-11-27
 
 `0.6.2` 的入口检查把「没写扩展名」当成「文件不在」，于是一次本来成功的安装被判成失败。
@@ -510,7 +538,8 @@
 - `npm test`：9 个文件全绿（`9/9 test files passed`），只依赖 `node:` 内置模块，没有第三方依赖、没有安装步骤。
 - 真机实测记录（2026-10-15，插件 `0.1.3` 与 `0.1.5`，harness `0.2.0-rc.2`）：见 `README.md` 的「已验证的事实（本机实测）」—— 组合树包含插件行、状态接口 `globalInstall=true`、桌面端巡检与真机打包（`electron-builder 26.15.3 --win dir` exit 0）、以及两个真机撞出来的坑（产物 `package.json` 带 UTF-8 BOM 被 `JSON.parse` 拒绝；`DSH Desktop.exe` 正在运行时打包被跳过）。**这一节本身没有重新跑过那条真机审计**，记录的是这次审计当时的结论，原样保留在 README 里。
 
-[未发布]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.3...HEAD
+[未发布]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.0...v0.6.2
 [0.6.1]: https://github.com/Devoid-aspirations/dsh-auto-update/commit/2dbe5a5
