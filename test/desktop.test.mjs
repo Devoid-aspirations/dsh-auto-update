@@ -13,10 +13,15 @@
  */
 
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import test from 'node:test'
+
+const runFile = promisify(execFile)
 
 import { desktopDefaults, normalizeConfig } from '../lib/config.js'
 import {
@@ -581,11 +586,49 @@ test('a sync is skipped, not corrupted, while the app is running', async () => {
     },
   }))
   assert.equal(result.status, 'skipped')
+  assert.equal(result.appRunning, true, 'the caller can tell this skip apart from a build lock or a disabled mode')
   assert.match(result.detail, /DSH Desktop Test is running/u, 'the probe asks about the name the manifest declares')
   assert.deepEqual(probed, ['DSH Desktop Test'])
   assert.equal(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version, '1.0.0', 'nothing was touched')
   assert.equal(existsSync(join(dir, 'dist')), false, 'and nothing was built')
   clean(parent)
+})
+
+test('a deferred sync waits for the app to close, then does the job and leaves its outcome behind', async () => {
+  const { dir, parent } = project({ version: '1.0.0' })
+  const stateDir = mkdtempSync(join(tmpdir(), 'dsh-waiter-'))
+  const lockFile = join(stateDir, 'desktop-waiter.lock')
+  const resultFile = join(stateDir, 'desktop-waiter.json')
+  const planFile = join(stateDir, 'plan.json')
+  writeFileSync(lockFile, JSON.stringify({ pid: process.pid, at: Date.now() }), 'utf8')
+  writeFileSync(planFile, JSON.stringify({
+    schema: 'dsh-auto-update/desktop-waiter/v1',
+    projectDir: dir,
+    pluginDir: '',
+    sourceDir: null,
+    mode: 'package',
+    harnessVersion: '0.2.0-rc.2',
+    logFile: join(dir, 'sync.log'),
+    buildCommand: buildStub(dir),
+    refreshZipArtifact: false,
+    appName: 'DSH Desktop Test',
+    waitMinutes: 5,
+    pollSeconds: 1,
+    lockFile,
+    resultFile,
+  }), 'utf8')
+  const waiter = fileURLToPath(new URL('../lib/desktop-waiter.mjs', import.meta.url))
+  await runFile(process.execPath, [waiter, planFile], { timeout: 60_000 })
+  const record = JSON.parse(readFileSync(resultFile, 'utf8'))
+  assert.equal(record.schema, 'dsh-auto-update/desktop-waiter/v1')
+  assert.equal(record.waitedOut, false)
+  assert.equal(record.result.status, 'packaged', 'the same sync the button would have run, completed after the app closed')
+  assert.equal(record.launched, false, 'the stub build ships no executable, so nothing is reopened')
+  assert.equal(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version, '0.2.0-rc.2', 'the manifest was bumped')
+  assert.equal(existsSync(lockFile), false, 'the waiter releases its lock when it is done')
+  assert.match(readFileSync(join(dir, 'sync.log'), 'utf8'), /rebuilt/u)
+  clean(parent)
+  clean(stateDir)
 })
 
 test('a zip refresh that fails leaves the previous distributable untouched', async () => {

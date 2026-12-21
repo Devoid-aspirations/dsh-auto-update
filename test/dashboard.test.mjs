@@ -300,3 +300,23 @@ test('an up-to-date page keeps the notes link in the drawer, not on the headline
   assert.match(html, /发行说明<\/dt>[\s\S]*?releases\/tag\/dsh-v0\.3\.0/u)
 })
 
+test('a desktop sync outcome gets a line that survives the reload it triggers', () => {
+  const html = renderDashboard(state())
+  assert.match(html, /<p class="sync-result" id="sync-result" role="status" aria-live="polite" hidden><\/p>/u)
+  assert.match(html, /const SYNC_KEY = 'dsh-auto-update:sync-result';/u)
+  assert.match(html, /rememberSyncResult\(line\.kind, line\.text\)/u)
+  // The old handler reloaded 1.5 s after posting, which is what erased the toast.
+  assert.doesNotMatch(html, /location\.reload\(\), 1500/u)
+  // Only a build that changed the payload reloads; an answered sync stays put.
+  assert.match(html, /if \(r\.status === 'packaged' \|\| r\.status === 'version-synced'\) \{/u)
+  // A repackage takes minutes: the request must outlive the 20 s default.
+  assert.match(html, /await post\('\/api\/v1\/desktop', \{\}, 30 \* 60 \* 1000\)/u)
+})
+
+test('a queued desktop sync says it is queued, not that nothing happened', () => {
+  const html = renderDashboard(state())
+  assert.match(html, /if \(r\.deferred === true\) \{/u)
+  assert.match(html, /同步已排队。DSH Desktop 正在运行/u)
+  assert.match(html, /桌面端已是最新，不需要同步/u)
+})
+

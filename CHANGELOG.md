@@ -12,6 +12,51 @@
 >
 > 还有一件事要写清楚：`0.1.5` **从未打过 tag**，所以「`0.1.5`」今天指的是**那个版本号**（`57af5f8` 提交的状态），不是一个标好的发布点 —— 页脚的链接因此指向提交而不是 tag。`0.1.0`–`0.1.4` 连提交都没有留下，也不是本仓库里的发布。**要回退到那一版，退的是提交 `57af5f8`，不是某个 tag。** 从 `0.1.6` 起，每一节都在发版当时写，tag 也在那时才真正打上（`v0.1.6` 与 `v0.1.7` 都已存在）。
 
+## [0.7.0] — 2026-12-21
+
+「同步桌面端」按钮不是没响应，是**响应的痕迹只活了 1.1 秒**：toast 在 1.5 秒后的自动刷新里被一起抹掉，而最该被看见的那句理由（`DSH Desktop is running; close it and sync again`）只在刷完以后折叠的「更多细节」里。更根本的是，在桌面端自己的窗口里点它，桌面端一退出，harness 作为它的子进程一起退，页面也没了 —— 「关掉再点一次」在桌面端里走不通。
+
+### 为什么改
+
+用户 18:17 报「点击同步桌面端无响应」。实测（本机 0.6.5）：
+
+- `POST /auto-update/api/v1/desktop` 89 ms 就回了 200，`{ result: { status: 'up-to-date', detail: 'manifest and packaged build both name 0.3.0-rc.4 …' } }`；
+- 用 headless Edge + CDP 真点页面：toast 显示「桌面端同步：up-to-date（…）」，按钮变成「同步中…」并禁用 —— 然后在 1.5 秒后的 `location.reload()` 里被清零：toast 空、按钮恢复、页面和没点过一样。成功分支也不调 `idle()`，按钮恢复原样全靠那次 reload；
+- `DSH Desktop.exe` 在跑时同步必然是 `skipped`（`appRunning` 在 `planDesktopSync` 判定为真，`syncDesktop` 直接返回 `DSH Desktop is running; close it and sync again (its files are locked while it runs)`）—— 这条原因刷新后只在折叠的细节里；
+- 0.6.5 起桌面端是 `desktop-shell` supervisor（restart `exit-only`）：关掉它，它拉起的 harness 一起退出，面板跟着没了 →
+  在桌面端里，「关掉后再点一次」不可能发生；
+- 另外 `post()` 的 `AbortSignal.timeout(20000)` 比一次真打包（几十秒到分钟）短：真正开始重打包时浏览器先报超时失败，服务器还在写盘。
+
+### 改了什么
+
+**结果不再一刷新就没了**
+
+- `lib/dashboard.js` 新增一条持久的「上次同步」结果行（`#sync-result`，`role="status"`），内容来自服务端状态里的 `state.desktopSync`（刷新后仍在，也在折叠区）；同一次点击的返回值先写进去，并进 `sessionStorage`（15 分钟内刷新回来还在）。
+- 不再无条件 `setTimeout(location.reload, 1500)`：`up-to-date` / `skipped` / `deferred` 不刷新（`idle()` 恢复按钮），只有真的重打包了（`packaged` / `version-synced`）才在 2.5 秒后刷新；失败内联显示。
+- 新 `describeDesktop(out)` 把结果说成人话（已是最新 / 已重新打包 / 没有执行 / 已排队 / 失败）。
+- `post()` 支持第三个参数 `timeoutMs`；桌面端同步用 30 分钟。
+
+**桌面端里那个死结：把「关掉 → 重建 → 重开」交给一个独立的等待器**
+
+- 新增 `lib/desktop-waiter.mjs`（独立 node 进程）：`runDesktopSync` 收到 `skipped` 且 `appRunning === true` 时，`armDesktopWaiter()` 把这次同步写成 plan（`$DSH_HOME/auto-update/desktop-waiter-plan-*.json`）并 spawn 它（`desktop-waiter.lock` 记 pid 防重）。
+  - 轮询 `tasklist` 等 `DSH Desktop.exe` 退出（3 s 一次，最长 120 分钟；等不到就记 `waitedOut: true` 的 `skipped`）；
+  - 退出后再睡 3 秒让句柄释放，然后**跑与按钮完全相同的 `syncDesktop`**（沿用 `config.desktop` 的 mode、buildCommand、refreshZip、zipSource、zipName、timeout）；
+  - 完成后按 `productName.exe` 找到 payload 里的可执行文件，`spawn(detached)` 重新打开桌面端；
+  - 把 `{ waitedOut, launched, result }` 原子写到 `$DSH_HOME/auto-update/desktop-waiter.json`。
+- `lib/index.js`：`adoptDesktopWaiter()` 在 boot 与每次 tick 把这份结果读进 `state.desktopSync`（`deferred: true`）并写一行日志，然后删掉文件（只读一次）；boot 时 `state.desktopSync` 也会从 `state.helper.desktop` 收获。
+- 面板在 `deferred` 时给出专门的提示：「同步已排队。DSH Desktop 正在运行…退出 DSH Desktop 后会自动重新打包、刷新绿色版并把它重新打开」。
+- `lib/desktop.js`：`syncDesktop` 的 `skipped` 结果带 `appRunning: true`，让调用方分得清是「程序在跑」还是「另一个同步在打包/功能关了」。
+
+### 验证
+
+- `test/dashboard.test.mjs` +2：结果行 / 不再 1.5 秒刷新 / 30 分钟超时 / `deferred` 文案的静态契约；`test/desktop.test.mjs` +1：等待器在 app 退出后真跑一次 sync（假 build、断言 manifest 升了、lock 释放了、结果文件 `status: packaged`），并断言 `skipped` 结果带 `appRunning: true`。`node test/run.mjs` → 14/14 test files passed（desktop 29/29）。
+- 真机 Click 见上（CDP 实测）；本轮修复**未重启验证**（重启后 0.7.0 才在跑）。
+
+### 降级 / 回滚
+
+- 新文件 `lib/desktop-waiter.mjs` 只被 `lib/index.js` 的 `armDesktopWaiter` spawn；退回 0.6.5：把 `lib/`、`test/`、`package.json` 回退到 `v0.6.5` 并删掉该文件即可。
+- 状态里新增可选键 `desktopSync`（`{...result, deferred?}`）；旧版本读到也不影响。
+
 ## [0.6.5] — 2026-12-21
 
 `0.3.0-rc.4` 装得上、也在跑，助手却把这次升级记成「无法确认」；桌面端外壳与助手各拉了一份 harness，抢不到端口的那个把桌面端弄成了「启动失败」；安装还留下了一个 583 MB 的 npm 暂存目录。三个都只在真实机器上才露面。
@@ -576,7 +621,8 @@
 - `npm test`：9 个文件全绿（`9/9 test files passed`），只依赖 `node:` 内置模块，没有第三方依赖、没有安装步骤。
 - 真机实测记录（2026-10-15，插件 `0.1.3` 与 `0.1.5`，harness `0.2.0-rc.2`）：见 `README.md` 的「已验证的事实（本机实测）」—— 组合树包含插件行、状态接口 `globalInstall=true`、桌面端巡检与真机打包（`electron-builder 26.15.3 --win dir` exit 0）、以及两个真机撞出来的坑（产物 `package.json` 带 UTF-8 BOM 被 `JSON.parse` 拒绝；`DSH Desktop.exe` 正在运行时打包被跳过）。**这一节本身没有重新跑过那条真机审计**，记录的是这次审计当时的结论，原样保留在 README 里。
 
-[未发布]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.5...HEAD
+[未发布]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.5...v0.7.0
 [0.6.5]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.2...v0.6.3

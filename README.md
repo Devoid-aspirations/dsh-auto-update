@@ -111,6 +111,8 @@ could not register the HTTP surface: webserver: duplicate prefix route "/auto-up
 
 也可以不等 harness 发布就手动同步：面板上的「同步桌面端」按钮，或 `POST /auto-update/api/v1/desktop`，或直接让助手做（`auto_update` 工具的 `desktop` 动作）。
 
+**程序还在跑的时候**：`DSH Desktop.exe` 会锁住它自己的文件，所以同步只能被跳过。这时点按钮会把这次同步**排给一个独立的等待器**（`lib/desktop-waiter.mjs`，`$DSH_HOME/auto-update/desktop-waiter.json`）—— 它在桌面端退出后（3 秒轮询，最多等 120 分钟）跑一遍与按钮相同的 `syncDesktop`，用新产物重新打开桌面端，并把结果留给下一次 boot 显示（`state.desktopSync`，面板上一行「上次同步」）。之所以要这样，是因为 0.6.5 起桌面端是 harness 的 supervisor：关掉它，面板也跟着没了，没有第二次点击的机会。结果不再靠 toast —— 它一直在结果行和 `state.desktopSync` 里，`up-to-date` / `skipped` / `deferred` 也不会再刷新页面。
+
 ### 外壳也要能打开 0.2 之后的界面
 
 dsh 0.2 起，Web GUI 多了浏览器鉴权：**裸地址会回 401**，只有 `dsh web` 打印出来的那个带 `?token=…` 的地址才能种下会话 cookie（`dsh-web-app` 里的 `authenticatedUrl`）。而外壳为了不重复弹浏览器标签页，给 0.2 之后的核心传的是 `--no-open` —— 于是那行地址没人接，窗口直接加载裸地址，看到的就只有 401。
