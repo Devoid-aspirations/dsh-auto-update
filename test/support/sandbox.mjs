@@ -323,7 +323,10 @@ const server = createServer((req, res) => {
       return
     }
     res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify(process.env.FAKE_NO_VERSION === '1' ? { ok: true, bootId } : { running: version, bootId, ok: true }))
+    // The real route is the plugin's status document, which names the version
+    // runningVersion (the first fake sent running, and that disagreement is
+    // exactly how the helper's verification stayed unverified in production).
+    res.end(JSON.stringify(process.env.FAKE_NO_VERSION === '1' ? { ok: true, bootId } : { runningVersion: version, bootId, ok: true }))
     return
   }
   if (req.url.startsWith('/auto-update/api/v1/internal/shutdown')) {

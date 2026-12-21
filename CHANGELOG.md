@@ -12,6 +12,44 @@
 >
 > 还有一件事要写清楚：`0.1.5` **从未打过 tag**，所以「`0.1.5`」今天指的是**那个版本号**（`57af5f8` 提交的状态），不是一个标好的发布点 —— 页脚的链接因此指向提交而不是 tag。`0.1.0`–`0.1.4` 连提交都没有留下，也不是本仓库里的发布。**要回退到那一版，退的是提交 `57af5f8`，不是某个 tag。** 从 `0.1.6` 起，每一节都在发版当时写，tag 也在那时才真正打上（`v0.1.6` 与 `v0.1.7` 都已存在）。
 
+## [0.6.5] — 2026-12-21
+
+`0.3.0-rc.4` 装得上、也在跑，助手却把这次升级记成「无法确认」；桌面端外壳与助手各拉了一份 harness，抢不到端口的那个把桌面端弄成了「启动失败」；安装还留下了一个 583 MB 的 npm 暂存目录。三个都只在真实机器上才露面。
+
+### 为什么改
+
+本地 17:20–17:24 用户手动触发 `0.3.0-rc.2` → `0.3.0-rc.4` 的升级：
+
+- `09:24:16` 助手已经确认 `0.3.0-rc.4 boots on disk (0.3.0-rc.4)`，停机、重启都走完，`09:24:20.336` 新 harness 起来并写下 `reconciled: 0.3.0-rc.4 is running — recording the update as succeeded`；
+- 可 `09:24:31` 助手却写 `the service answered, but the auto-update route reported no version — accepting the replacement as up but unverified`，`helper.json` 的 `verified` 停在 `false`；
+- `09:24:20.406` 还有第二个 `boot 35580-…`（距第一个只差 70ms），它抢不到 3080，启动日志是 `listen EADDRINUSE 127.0.0.1:3080`，DSH Desktop 记下「插件树启动失败（startup failed）」，界面短暂显示启动失败，之后才切到「另一个已存在的 dsh 服务」；
+- 之后在 `…\npm\node_modules\@deepseek-ai\` 里多出一个 `.dsh-L8W43X9e`：npm 替换全局包时把旧树改名到这儿，正常收尾时会删掉；这次 npm 在树一写好就被 salvage 停掉，没来得及删。它没有 `package.json`、没有 `lib`，只有半删的 `node_modules`，占 583 MB —— 没人引用它，但会一直留在那里。
+
+三个根因：
+
+1. **字段名对不上**。`lib/restart.js` 的 `healthCheck()` 读 `body.running`，可插件 `/auto-update/api/v1/status` 文档里叫 `runningVersion` —— 它从来没有 `running`。于是 90 秒窗口里每一枪都是「200，但报不出版本」，`verifyRunning` 只能按「在服务但未验证」放行。测试没抓到，因为 `test/support/sandbox.mjs` 的假 harness 照着同一个错名回 `running`。日志里 `reported no version` 从 0.1.x 时代（2026-10-06）就已有，一直如此。
+2. **桌面端没被认成 supervisor**。`detectedSupervisor()` 只看 `DSH_WEB_MODE=desktop`，而 dsh-desktop 0.2.1-rc.2 的 `main.js` 起 harness 时只传 `env: { ...process.env }`，全部代码里没有一处设这个变量；父进程名才是真的信号（它直接 spawn `node … dsh/lib/bin.js web`）。认不出来 → `supervisor: none` → `restartMode: respawn` → 助手自己拉一份，桌面端见自己的子进程退出（`DSH web 服务退出 code=1`）又拉一份，两个撞在 3080 上。
+3. **npm 的暂存目录没人扫**。salvage 提前停 npm 会让 `.<name>-<hash>` 的旧树副本留在包里 —— 0.6.5 起在「新树已 boot on disk」之后顺手清掉。
+
+### 改了什么
+
+- `lib/restart.js` 的 `healthCheck()`：先读 `runningVersion`，没有再看旧名 `running`（兼容还没升上来的插件）。
+- `lib/restart.js` 的 `detectedSupervisor()`：新增可注入的 `parentName` 参数，Windows 上默认用 `tasklist /FI "PID eq N" /FO CSV /NH` 取父进程映像名，`DSH Desktop.exe` → `desktop-shell` → `restartMode: exit-only`（助手只停宿主，由桌面端把新版本拉回来，不再各拉一份）。取不到名字（非 Windows 等）就回落到原来的环境变量判断。
+- `lib/npm.js` 新增 `sweepStaleStaging(packageDir)`：只看 package 的 scope 目录里名字严格匹配 `^\.<包名>-[A-Za-z0-9]{4,}$` 的真实目录（不跟符号链接），用 `rmSync` 清掉并返回 `{names, bytes}`；别的相似名字、兄弟包一律不碰。
+- `lib/update-helper.mjs`：`probeInstalledTree` 通过（新树能 `--version`）之后、写 `state({phase:'installed'})` 之前调用一次 `sweepStaleStaging(packageDir)`，清到东西就 `say(... removed N npm staging directory ... (X MB): <名字>)`。清理失败不影响升级结论。
+- 测试：`test/support/sandbox.mjs` 假 harness 改回真实形状 `{ runningVersion, bootId }`；`test/helper-e2e.test.mjs` 的 `servingVersion()` 也按真实字段读（`runningVersion ?? running`）；新增 `test/supervisor.test.mjs` 7 例（桌面父进程名 / 旧环境变量 / 终端父进程不误判 / systemd、pm2 归属 / 健康检查读 runningVersion / 旧字段回退 / 无版本字段）；`test/npm.test.mjs` 新增 `sweepStaleStaging` 2 例（只删 `.dsh-<hash>`，兄弟包 / `.dsh` / `.other-*` 不动；目录不存在不抛）；`test/helper-e2e.test.mjs` 新增「装好后把被中断 reify 留下的暂存目录扫掉」1 例。
+
+### 验证
+
+- `node test/run.mjs` → 14/14 test files passed；`test/helper-e2e.test.mjs` 13/13（其中「a newer release is installed … verified」在改后的假 harness 下才真的走到 `verified: true` 分支；`unverified` 与 401 两例仍按原样放行；新加的 sweep 用例断言日志里有 `removed 1 npm staging directory…` 且新树完好）。
+- 父进程名读取在本机对真实 `DSH Desktop.exe` 验证过：`tasklist /FI "PID eq 4932" /FO CSV /NH` → `"DSH Desktop.exe","4932",…`。
+- 真机那 583 MB 的 `.dsh-L8W43X9e` 已手动删除，删除后 `npm ls -g --depth=0` 仍是 `@deepseek-ai/dsh@0.3.0-rc.4`、状态接口 200；真机判定（`supervisor desktop-shell, restart exit-only`）与自动清理待重启后看 boot 行。
+
+### 已知未做 / 注意
+
+- 这次生效需要一次「由桌面端直接拉起」的重启：先退出 DSH Desktop，确认 3080 上旧的 harness 也已退出（当前是 pid 22216，父进程是一个早已退出的 powershell，桌面端不管它），再重新打开应用。
+- 桌面端分发件同步仍被跳过（DSH Desktop 正在运行、文件被锁）：`desktop.stale: true`，drift 是 `main.js.bak-before-cookie-first (not in the project)` 与 `README.md`。0.6.5 不改这一条；要等关掉桌面端后再点一次「同步桌面端」。
+
 ## [0.6.4] — 2026-12-15
 
 `0.3.0-rc.2` 的升级验不通过，是因为宿主给所有没声明 `auth` 的路由加了登录墙：助手拿不到版本号，把健康的新版本回滚了。
@@ -538,7 +576,8 @@
 - `npm test`：9 个文件全绿（`9/9 test files passed`），只依赖 `node:` 内置模块，没有第三方依赖、没有安装步骤。
 - 真机实测记录（2026-10-15，插件 `0.1.3` 与 `0.1.5`，harness `0.2.0-rc.2`）：见 `README.md` 的「已验证的事实（本机实测）」—— 组合树包含插件行、状态接口 `globalInstall=true`、桌面端巡检与真机打包（`electron-builder 26.15.3 --win dir` exit 0）、以及两个真机撞出来的坑（产物 `package.json` 带 UTF-8 BOM 被 `JSON.parse` 拒绝；`DSH Desktop.exe` 正在运行时打包被跳过）。**这一节本身没有重新跑过那条真机审计**，记录的是这次审计当时的结论，原样保留在 README 里。
 
-[未发布]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.4...HEAD
+[未发布]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.5...HEAD
+[0.6.5]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/Devoid-aspirations/dsh-auto-update/compare/v0.6.0...v0.6.2

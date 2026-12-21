@@ -236,7 +236,9 @@ async function setup(options = {}) {
       const response = await fetch(`${url}${STATUS_PATH}`)
       if (!response.ok) return null
       const body = await response.json()
-      return { running: body.running, bootId: body.bootId }
+      // The real status document names the version runningVersion; the fake
+      // serves the same shape so a helper reading the wrong field is caught.
+      return { running: body.runningVersion ?? body.running, bootId: body.bootId }
     } catch {
       return null
     }
@@ -291,6 +293,24 @@ test('a newer release is installed, the harness is replaced, and the new version
   const serving = await box.servingVersion()
   assert.equal(serving?.running, TO, 'the process serving the port reports the new version')
   assert.notEqual(serving?.bootId, box.currentBoot, 'and it is a different boot')
+})
+
+test('a staging directory an interrupted reify left behind is swept after the install boots', async (t) => {
+  const box = await setup()
+  t.after(box.teardown)
+
+  // What npm leaves when it is stopped mid-reify: the old tree renamed beside
+  // the package (`.<name>-<hash>`) and then never deleted.
+  const scope = join(box.root, '@deepseek-ai')
+  const leftover = join(scope, '.dsh-L8W43X9e', 'node_modules', 'stale')
+  mkdirSync(leftover, { recursive: true })
+  writeFileSync(join(leftover, 'index.js'), 'stale'.repeat(500))
+
+  const { code } = await box.runHelper()
+  assert.equal(code, 0, 'the helper exits cleanly')
+  assert.equal(existsSync(join(scope, '.dsh-L8W43X9e')), false, 'the leftover copy is gone')
+  assert.equal(existsSync(join(scope, 'dsh', 'package.json')), true, 'the new tree is untouched')
+  assert.match(box.readLog(), /removed 1 npm staging directory left by an interrupted install/u)
 })
 
 test('a release that will not boot is rolled back to the working version', async (t) => {
